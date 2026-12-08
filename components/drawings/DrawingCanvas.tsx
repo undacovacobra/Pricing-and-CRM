@@ -3,7 +3,8 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { triggerBackup } from "@/lib/backup/trigger";
-import { putDrawing, getDrawing } from "@/lib/offline/db";
+import { putDrawing, getDrawing, markDrawingSynced } from "@/lib/offline/db";
+import { flushPendingDrawings } from "@/lib/offline/sync";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Undo2, ZoomIn, ZoomOut, RotateCcw, Trash2, Save, Hand, Pencil as PencilIcon, Eraser } from "lucide-react";
@@ -49,6 +50,7 @@ export function DrawingCanvas({ jobId, drawing }: { jobId: string; drawing: JobD
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [saving, setSaving] = useState(false);
+  const [saveNote, setSaveNote] = useState<{ text: string; tone: "ok" | "warn" } | null>(null);
   const [dirty, setDirty] = useState(false);
   const [canUndo, setCanUndo] = useState(strokesRef.current.length > 0);
 
@@ -98,12 +100,41 @@ export function DrawingCanvas({ jobId, drawing }: { jobId: string; drawing: JobD
     (async () => {
       const local = await getDrawing(drawing.id);
       if (cancelled) return;
-      if (local?.pendingSync) {
-        strokesRef.current = (local.strokes as DrawingStroke[]) ?? [];
-        setLabel(local.label);
-        setCanUndo(strokesRef.current.length > 0);
+
+      // Prefer the copy on this device when it holds work the server doesn't.
+      // Checking only `pendingSync` wasn't enough: a save that reached the
+      // device but never reached the server left the flag clear, and this
+      // branch then overwrote the local copy with the empty server version —
+      // which is how a finished drawing could vanish on reopen.
+      const localStrokes = (local?.strokes as DrawingStroke[] | undefined) ?? [];
+      const serverStrokes = (drawing.strokes as DrawingStroke[] | undefined) ?? [];
+      const localTime = Date.parse(local?.updated_at ?? "") || 0;
+      const serverTime = Date.parse(drawing.updated_at ?? "") || 0;
+      const localIsNewer = localTime > serverTime;
+      const localHasMore = localStrokes.length > serverStrokes.length;
+      const preferLocal = Boolean(local) && (local!.pendingSync || localIsNewer || localHasMore);
+
+      if (preferLocal) {
+        strokesRef.current = localStrokes;
+        setLabel(local!.label);
+        setCanUndo(localStrokes.length > 0);
         setDirty(true);
         redraw();
+        // It never made it to the server, so queue it and push it now.
+        if (!local!.pendingSync) {
+          await putDrawing({
+            id: drawing.id,
+            job_id: jobId,
+            label: local!.label,
+            strokes: localStrokes,
+            thumbnail: local!.thumbnail ?? null,
+            sort_order: local!.sort_order ?? drawing.sort_order ?? 0,
+            updated_at: local!.updated_at ?? new Date().toISOString(),
+            pendingSync: true,
+          });
+        }
+        setSaveNote({ text: "Recovered unsaved work from this device — uploading it now.", tone: "warn" });
+        flushPendingDrawings().catch(() => {});
       } else {
         putDrawing({
           id: drawing.id,
@@ -274,59 +305,89 @@ export function DrawingCanvas({ jobId, drawing }: { jobId: string; drawing: JobD
     redraw();
   }
 
+  // How long to wait on the server before giving up and leaving the drawing
+  // queued. A phone with one bar reports itself "online" while requests stall
+  // forever, which is what left Save spinning with the work lost.
+  const SAVE_TIMEOUT_MS = 15000;
+
   async function save() {
+    if (saving) return;
     setSaving(true);
-    const canvas = canvasRef.current;
-    const thumbCanvas = document.createElement("canvas");
-    thumbCanvas.width = 320;
-    thumbCanvas.height = 240;
-    const tctx = thumbCanvas.getContext("2d");
-    if (tctx && canvas) {
-      tctx.fillStyle = "#ffffff";
-      tctx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
-      tctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, thumbCanvas.width, thumbCanvas.height);
-    }
-    const thumbnail = thumbCanvas.toDataURL("image/png");
-    const now = new Date().toISOString();
-
-    // Always persist locally first so a save never loses work, online or not.
-    const online = typeof navigator === "undefined" ? true : navigator.onLine;
-    await putDrawing({
-      id: drawing.id,
-      job_id: jobId,
-      label,
-      strokes: strokesRef.current,
-      thumbnail,
-      sort_order: drawing.sort_order ?? 0,
-      updated_at: now,
-      pendingSync: !online,
-    });
-
-    if (online) {
-      const { error } = await supabase
-        .from("job_drawings")
-        .update({ label, strokes: strokesRef.current, thumbnail })
-        .eq("id", drawing.id);
-      if (error) {
-        // Network blip — keep it queued for the sync engine.
-        await putDrawing({
-          id: drawing.id,
-          job_id: jobId,
-          label,
-          strokes: strokesRef.current,
-          thumbnail,
-          sort_order: drawing.sort_order ?? 0,
-          updated_at: now,
-          pendingSync: true,
-        });
-      } else {
-        triggerBackup({ jobId });
-        router.refresh();
+    setSaveNote(null);
+    try {
+      const canvas = canvasRef.current;
+      const thumbCanvas = document.createElement("canvas");
+      thumbCanvas.width = 320;
+      thumbCanvas.height = 240;
+      const tctx = thumbCanvas.getContext("2d");
+      if (tctx && canvas) {
+        tctx.fillStyle = "#ffffff";
+        tctx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+        tctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, 0, 0, thumbCanvas.width, thumbCanvas.height);
       }
-    }
+      const thumbnail = thumbCanvas.toDataURL("image/png");
+      const now = new Date().toISOString();
 
-    setDirty(false);
-    setSaving(false);
+      const record = {
+        id: drawing.id,
+        job_id: jobId,
+        label,
+        strokes: strokesRef.current,
+        thumbnail,
+        sort_order: drawing.sort_order ?? 0,
+        updated_at: now,
+      };
+
+      // Save on the device FIRST and leave it marked as pending. Only the
+      // server's confirmation clears that flag, so work is never stranded:
+      // if anything below fails, the sync engine still has it to retry.
+      await putDrawing({ ...record, pendingSync: true });
+      setDirty(false);
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSaveNote({ text: "Saved on this device — it'll upload when you're back online.", tone: "ok" });
+        return;
+      }
+
+      // upsert, not update: an update silently changes nothing when the row is
+      // missing (e.g. a page started offline) and reports no error.
+      const result = await Promise.race([
+        supabase
+          .from("job_drawings")
+          .upsert(
+            { id: drawing.id, job_id: jobId, label, strokes: strokesRef.current, thumbnail, sort_order: drawing.sort_order ?? 0 },
+            { onConflict: "id" },
+          )
+          .then((r) => ({ kind: "done" as const, error: r.error })),
+        new Promise<{ kind: "timeout" }>((resolve) =>
+          setTimeout(() => resolve({ kind: "timeout" }), SAVE_TIMEOUT_MS),
+        ),
+      ]);
+
+      if (result.kind === "timeout") {
+        setSaveNote({ text: "Your drawing is saved on this device, but the connection stalled — it'll upload automatically.", tone: "warn" });
+        return;
+      }
+      if (result.error) {
+        setSaveNote({ text: `Saved on this device. Couldn't reach the server yet (${result.error.message}) — it'll retry.`, tone: "warn" });
+        return;
+      }
+
+      await markDrawingSynced(drawing.id);
+      setSaveNote({ text: "Saved.", tone: "ok" });
+      triggerBackup({ jobId });
+      router.refresh();
+    } catch (e) {
+      // The drawing is already on the device at this point; say so rather than
+      // leaving the button spinning.
+      setSaveNote({
+        text: `Saved on this device, but syncing hit a problem: ${e instanceof Error ? e.message : String(e)}`,
+        tone: "warn",
+      });
+    } finally {
+      // Always clear the spinner — this is what previously never ran.
+      setSaving(false);
+    }
   }
 
   return (
@@ -342,9 +403,13 @@ export function DrawingCanvas({ jobId, drawing }: { jobId: string; drawing: JobD
           placeholder="Page label"
         />
         <Button type="button" size="sm" className="ml-auto" onClick={save} disabled={saving || !dirty}>
-          <Save className="h-4 w-4" /> {saving ? "Saving..." : "Save"}
+          <Save className="h-4 w-4" /> {saving ? "Saving..." : dirty ? "Save" : "Saved"}
         </Button>
       </div>
+
+      {saveNote && (
+        <p className={`text-xs ${saveNote.tone === "ok" ? "text-green-700" : "text-orange-700"}`}>{saveNote.text}</p>
+      )}
 
       <div className="flex items-center gap-1 flex-wrap rounded-lg border bg-slate-50 p-1.5">
         <Button type="button" variant={tool === "draw" ? "default" : "outline"} size="sm" onClick={() => setTool("draw")} title="Pen">
