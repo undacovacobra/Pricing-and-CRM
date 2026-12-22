@@ -5,7 +5,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { ChevronRight, Phone, Mail, Search, Users, Building2 } from "lucide-react";
-import { formatPhoneNumber, customerName } from "@/lib/utils";
+import { formatDate, formatPhoneNumber, customerName } from "@/lib/utils";
 import { CUSTOMER_TYPE_LABELS, UMBRELLA_CUSTOMER_TYPES, type Customer } from "@/lib/types/database";
 
 interface CustomerWithJobs extends Customer {
@@ -48,6 +48,9 @@ function CustomerRow({ customer }: { customer: CustomerWithJobs }) {
                 {customer.city}{customer.state ? `, ${customer.state}` : ""}
               </p>
             )}
+            <p className="text-xs text-muted-foreground">
+              Added {formatDate(customer.created_at)}
+            </p>
           </div>
           <div className="flex items-center gap-3">
             {activeJobs.length > 0 && (

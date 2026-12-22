@@ -82,6 +82,9 @@ export function JobBoard({ jobs }: { jobs: JobWithCustomer[] }) {
                           {job.customer.first_name} {job.customer.last_name}
                         </p>
                       )}
+                      <p className="text-xs text-muted-foreground">
+                        Added {formatDate(job.created_at)}
+                      </p>
                     </div>
                     <div className="text-right space-y-1">
                       <JobStageBadge stage={job.stage as JobStage} />
@@ -129,6 +132,9 @@ export function JobBoard({ jobs }: { jobs: JobWithCustomer[] }) {
                                 {formatCurrency(job.estimated_value)}
                               </p>
                             )}
+                            <p className="text-xs text-muted-foreground mt-2">
+                              Added {formatDate(job.created_at)}
+                            </p>
                           </CardContent>
                         </Card>
                       </Link>
@@ -157,6 +163,9 @@ export function JobBoard({ jobs }: { jobs: JobWithCustomer[] }) {
                               {job.customer.first_name} {job.customer.last_name}
                             </p>
                           )}
+                          <p className="text-xs text-muted-foreground">
+                            Added {formatDate(job.created_at)}
+                          </p>
                         </div>
                         <div className="text-right">
                           <JobStageBadge stage="finished" />
