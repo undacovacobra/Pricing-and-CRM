@@ -81,6 +81,12 @@ export default async function CustomerDetailPage({ params }: { params: Promise<{
               </a>
             )}
           </div>
+          <p className="text-xs text-muted-foreground mt-1">
+            Added {formatDate(customer.created_at)}
+            {customer.updated_at && customer.updated_at !== customer.created_at
+              ? ` · Last updated ${formatDate(customer.updated_at)}`
+              : ""}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Button asChild variant="outline" size="sm">

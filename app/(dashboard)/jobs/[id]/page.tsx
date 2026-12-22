@@ -154,6 +154,12 @@ export default async function JobDetailPage({ params }: { params: Promise<{ id: 
               {customer.first_name} {customer.last_name}
             </Link>
           )}
+          <p className="text-xs text-muted-foreground mt-1">
+            Added {formatDate(job.created_at)}
+            {job.updated_at && job.updated_at !== job.created_at
+              ? ` · Last updated ${formatDate(job.updated_at)}`
+              : ""}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <StageSelector jobId={id} currentStage={job.stage as JobStage} />
